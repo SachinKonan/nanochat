@@ -37,6 +37,15 @@ class GPTConfig:
     # Characters: L=long (full context), S=short (half context)
     # Examples: "L"=all full context, "SL"=alternating, "SSL"=two short then one long
     window_pattern: str = "SSSL"
+    # MoE configuration (None = dense model, no MoE)
+    use_moe: bool = False
+    moe_num_experts: int = 64
+    moe_num_experts_per_tok: int = 8
+    moe_intermediate: int = 0  # 0 = auto-derive as n_embd/3 aligned to 64
+    moe_aux_loss_coeff: float = 0.01
+    moe_max_recurrence: int = 1  # 1 = no looping
+    moe_use_act: bool = False  # adaptive computation time
+    moe_act_loss_coeff: float = 0.01
 
 
 def norm(x):
@@ -135,12 +144,36 @@ class Block(nn.Module):
     def __init__(self, config, layer_idx):
         super().__init__()
         self.attn = CausalSelfAttention(config, layer_idx)
-        self.mlp = MLP(config)
+        self.is_moe = config.use_moe
+        if self.is_moe:
+            from nanochat.moe import MoEMLP
+            moe_intermediate = config.moe_intermediate
+            if moe_intermediate == 0:
+                moe_intermediate = None  # auto-derive
+            self.mlp = MoEMLP(
+                hidden_size=config.n_embd,
+                num_experts=config.moe_num_experts,
+                num_experts_per_tok=config.moe_num_experts_per_tok,
+                expert_intermediate=moe_intermediate,
+                max_recurrence_steps=config.moe_max_recurrence,
+                use_act=config.moe_use_act,
+                aux_loss_coeff=config.moe_aux_loss_coeff,
+                act_loss_coeff=config.moe_act_loss_coeff,
+            )
+        else:
+            self.mlp = MLP(config)
 
     def forward(self, x, ve, cos_sin, window_size, kv_cache):
         x = x + self.attn(norm(x), ve, cos_sin, window_size, kv_cache)
-        x = x + self.mlp(norm(x))
-        return x
+        if self.is_moe:
+            B, T, D = x.shape
+            mlp_input = norm(x).reshape(-1, D)
+            mlp_out, aux_loss, act_loss, avg_steps = self.mlp(mlp_input)
+            x = x + mlp_out.reshape(B, T, D)
+            return x, aux_loss, act_loss, avg_steps
+        else:
+            x = x + self.mlp(norm(x))
+            return x
 
 
 class GPT(nn.Module):
@@ -213,8 +246,10 @@ class GPT(nn.Module):
             torch.nn.init.uniform_(block.attn.c_k.weight, -s, s)
             torch.nn.init.uniform_(block.attn.c_v.weight, -s, s)
             torch.nn.init.zeros_(block.attn.c_proj.weight) # projections are zero
-            torch.nn.init.uniform_(block.mlp.c_fc.weight, -s, s)
-            torch.nn.init.zeros_(block.mlp.c_proj.weight)
+            if not block.is_moe:
+                torch.nn.init.uniform_(block.mlp.c_fc.weight, -s, s)
+                torch.nn.init.zeros_(block.mlp.c_proj.weight)
+            # MoE weights are initialized by SonicMoE / TorchMoE constructors
 
         # Per-layer scalars
         self.resid_lambdas.fill_(1.0)   # 1.0 => typical residual connections at init
@@ -300,12 +335,33 @@ class GPT(nn.Module):
         This is ~1% off from the exact formulas of Chinchilla paper, the difference is:
         - Chinchilla counts the embedding layer as flops (? weird, it's just a lookup => we ignore)
         - Chinchilla counts exp/sum/divide in attention softmax as flops (a little sus and very tiny => we ignore)
+
+        For MoE models: we count active FLOPs (top_k experts, not all experts), since that's
+        what actually runs per token. Recurrence multiplies MoE FLOPs by max_recurrence.
         """
         nparams = sum(p.numel() for p in self.parameters())
         # Exclude non-matmul params: embeddings and per-layer scalars
         value_embeds_numel = sum(ve.weight.numel() for ve in self.value_embeds.values())
         nparams_exclude = (self.transformer.wte.weight.numel() + value_embeds_numel +
                           self.resid_lambdas.numel() + self.x0_lambdas.numel())
+
+        # For MoE, we need special handling: exclude total MoE params and add active FLOPs
+        moe_total_params = 0
+        moe_active_flops = 0
+        if self.config.use_moe:
+            for block in self.transformer.h:
+                if block.is_moe:
+                    mlp = block.mlp
+                    # Count all MoE params (to exclude from the generic 6*N calculation)
+                    moe_total_params += sum(p.numel() for p in mlp.parameters())
+                    # Active FLOPs = top_k * 3 * hidden_size * expert_intermediate (forward only = *2)
+                    # With 6x multiplier for fwd+bwd: 6 * top_k * 3 * h * e_int / num_experts
+                    # But it's easier: active params per token = top_k * (3 * h * e_int)
+                    active_expert_params = mlp.num_experts_per_tok * 3 * mlp.hidden_size * mlp.expert_intermediate
+                    # Multiply by recurrence steps
+                    recurrence = mlp.max_steps
+                    moe_active_flops += 6 * active_expert_params * recurrence
+
         h, q, t = self.config.n_head, self.config.n_embd // self.config.n_head, self.config.sequence_len
         # Sum attention FLOPs per layer, accounting for sliding window
         attn_flops = 0
@@ -313,7 +369,8 @@ class GPT(nn.Module):
             window = window_size[0]  # (left, right) tuple, we use left
             effective_seq = t if window < 0 else min(window, t)
             attn_flops += 12 * h * q * effective_seq
-        num_flops_per_token = 6 * (nparams - nparams_exclude) + attn_flops
+        # Dense params FLOPs (excluding MoE total params) + MoE active FLOPs
+        num_flops_per_token = 6 * (nparams - nparams_exclude - moe_total_params) + moe_active_flops + attn_flops
         return num_flops_per_token
 
     def num_scaling_params(self):
@@ -349,14 +406,46 @@ class GPT(nn.Module):
         model_dim = self.config.n_embd
         ddp, rank, local_rank, world_size = get_dist_info()
 
-        # Separate out all parameters into groups
-        matrix_params = list(self.transformer.h.parameters())
+        # Separate out all parameters into groups.
+        # For MoE models, we need to route:
+        #   - MoE expert weights (gate_proj, up_proj, down_proj) → Muon (standard weight matrices)
+        #   - MoE router weights → AdamW (small linear layer, not a standard weight matrix)
+        #   - ACT halt_head weights → AdamW (small linear head)
+        #   - step_embeds → frozen (buffer, not a parameter)
+        #   - Everything else → same as dense model
         value_embeds_params = list(self.value_embeds.parameters())
         embedding_params = list(self.transformer.wte.parameters())
         lm_head_params = list(self.lm_head.parameters())
         resid_params = [self.resid_lambdas]
         x0_params = [self.x0_lambdas]
-        assert len(list(self.parameters())) == len(matrix_params) + len(embedding_params) + len(lm_head_params) + len(value_embeds_params) + len(resid_params) + len(x0_params)
+
+        # Collect transformer.h parameters, splitting out MoE router/halt params
+        moe_adamw_params = []  # router weights, halt_head
+        matrix_params = []     # attention weights + MoE expert weights (all 2D matrices for Muon)
+
+        all_h_params = set()
+        for block in self.transformer.h:
+            if block.is_moe:
+                for name, p in block.mlp.named_parameters():
+                    all_h_params.add(p)
+                    # Router and halt_head go to AdamW
+                    if 'router' in name or 'halt_head' in name:
+                        moe_adamw_params.append(p)
+                    else:
+                        # Expert weights go to Muon (they are 2D matrices)
+                        matrix_params.append(p)
+                # Attention params go to Muon as usual
+                for p in block.attn.parameters():
+                    all_h_params.add(p)
+                    matrix_params.append(p)
+            else:
+                for p in block.parameters():
+                    all_h_params.add(p)
+                    matrix_params.append(p)
+
+        total_expected = len(matrix_params) + len(embedding_params) + len(lm_head_params) + len(value_embeds_params) + len(resid_params) + len(x0_params) + len(moe_adamw_params)
+        total_actual = len(list(self.parameters()))
+        assert total_expected == total_actual, f"Parameter count mismatch: expected {total_expected}, got {total_actual}"
 
         # Scale the LR for the AdamW parameters by ∝1/√dmodel (tuned for 768 dim model)
         dmodel_lr_scale = (model_dim / 768) ** -0.5
@@ -371,6 +460,11 @@ class GPT(nn.Module):
             dict(kind='adamw', params=resid_params, lr=scalar_lr * 0.01, betas=adam_betas, eps=1e-10, weight_decay=0.0),
             dict(kind='adamw', params=x0_params, lr=scalar_lr, betas=(0.96, 0.95), eps=1e-10, weight_decay=0.0),  # higher beta1 for x0
         ]
+        # MoE router/halt params go to AdamW (if any)
+        if moe_adamw_params:
+            param_groups.append(dict(
+                kind='adamw', params=moe_adamw_params, lr=matrix_lr * dmodel_lr_scale, betas=adam_betas, eps=1e-10, weight_decay=0.0,
+            ))
         # Muon groups (matrix params, grouped by shape for stacking)
         for shape in sorted({p.shape for p in matrix_params}):
             group_params = [p for p in matrix_params if p.shape == shape]
@@ -400,10 +494,25 @@ class GPT(nn.Module):
         x = self.transformer.wte(idx) # embed current token
         x = norm(x)
         x0 = x  # save initial normalized embedding for x0 residual
+
+        # Accumulate MoE auxiliary losses across layers
+        total_aux_loss = 0.0
+        total_act_loss = 0.0
+        total_avg_steps = 0.0
+        moe_layer_count = 0
+
         for i, block in enumerate(self.transformer.h):
             x = self.resid_lambdas[i] * x + self.x0_lambdas[i] * x0
             ve = self.value_embeds[str(i)](idx) if str(i) in self.value_embeds else None
-            x = block(x, ve, cos_sin, self.window_sizes[i], kv_cache)
+            block_out = block(x, ve, cos_sin, self.window_sizes[i], kv_cache)
+            if block.is_moe:
+                x, aux_loss, act_loss, avg_steps = block_out
+                total_aux_loss = total_aux_loss + aux_loss
+                total_act_loss = total_act_loss + act_loss
+                total_avg_steps += avg_steps
+                moe_layer_count += 1
+            else:
+                x = block_out
         x = norm(x)
 
         # Forward the lm_head (compute logits)
@@ -415,9 +524,11 @@ class GPT(nn.Module):
 
         if targets is not None:
             # training: given the targets, compute and return the loss
-            # TODO experiment with chunked cross-entropy?
-            loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1), ignore_index=-1, reduction=loss_reduction)
-            return loss
+            ce_loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1), ignore_index=-1, reduction=loss_reduction)
+            # For evaluation (loss_reduction='none'), return only CE loss — aux/act are irrelevant
+            if self.config.use_moe and loss_reduction == 'mean':
+                return ce_loss, total_aux_loss, total_act_loss, total_avg_steps / max(moe_layer_count, 1)
+            return ce_loss
         else:
             # inference: just return the logits directly
             return logits

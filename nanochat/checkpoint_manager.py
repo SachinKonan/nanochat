@@ -26,6 +26,16 @@ def _patch_missing_config_keys(model_config_kwargs):
     if "window_pattern" not in model_config_kwargs:
         model_config_kwargs["window_pattern"] = "L"
         log0(f"Patching missing window_pattern in model config to 'L'")
+    # Old models were dense (no MoE)
+    if "use_moe" not in model_config_kwargs:
+        model_config_kwargs["use_moe"] = False
+        model_config_kwargs.setdefault("moe_num_experts", 64)
+        model_config_kwargs.setdefault("moe_num_experts_per_tok", 8)
+        model_config_kwargs.setdefault("moe_intermediate", 0)
+        model_config_kwargs.setdefault("moe_aux_loss_coeff", 0.01)
+        model_config_kwargs.setdefault("moe_max_recurrence", 1)
+        model_config_kwargs.setdefault("moe_use_act", False)
+        model_config_kwargs.setdefault("moe_act_loss_coeff", 0.01)
 
 def _patch_missing_keys(model_data, model_config):
     """Add default values for new parameters that may be missing in old checkpoints."""

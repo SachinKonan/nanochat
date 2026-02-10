@@ -51,6 +51,15 @@ parser.add_argument("--aspect-ratio", type=int, default=64, help="model_dim = de
 parser.add_argument("--head-dim", type=int, default=128, help="target head dimension for attention")
 parser.add_argument("--max-seq-len", type=int, default=2048, help="max context length")
 parser.add_argument("--window-pattern", type=str, default="SSSL", help="sliding window pattern tiled across layers: L=full, S=half context (e.g. 'SSL')")
+# MoE architecture
+parser.add_argument("--use-moe", action="store_true", help="replace dense MLP with Mixture-of-Experts")
+parser.add_argument("--moe-num-experts", type=int, default=64, help="total number of routed experts")
+parser.add_argument("--moe-top-k", type=int, default=8, help="number of experts activated per token")
+parser.add_argument("--moe-intermediate", type=int, default=0, help="expert FFN intermediate dim (0 = auto: n_embd/3 aligned to 64)")
+parser.add_argument("--aux-loss-coeff", type=float, default=0.01, help="coefficient for MoE load-balancing auxiliary loss")
+parser.add_argument("--max-recurrence-steps", type=int, default=1, help="MoE recurrence steps per layer (1 = no looping)")
+parser.add_argument("--use-act", action="store_true", help="enable Adaptive Computation Time for MoE recurrence")
+parser.add_argument("--act-loss-coeff", type=float, default=0.01, help="coefficient for ACT ponder cost penalty")
 # Training horizon (only one used, in order of precedence)
 parser.add_argument("--num-iterations", type=int, default=-1, help="explicit number of optimization steps (-1 = disable)")
 parser.add_argument("--target-flops", type=float, default=-1.0, help="calculate num_iterations to reach target_flops (-1 = disable)")
@@ -133,6 +142,14 @@ def build_model_meta(depth):
         sequence_len=args.max_seq_len, vocab_size=vocab_size,
         n_layer=depth, n_head=num_heads, n_kv_head=num_heads, n_embd=model_dim,
         window_pattern=args.window_pattern,
+        use_moe=args.use_moe,
+        moe_num_experts=args.moe_num_experts,
+        moe_num_experts_per_tok=args.moe_top_k,
+        moe_intermediate=args.moe_intermediate,
+        moe_aux_loss_coeff=args.aux_loss_coeff,
+        moe_max_recurrence=args.max_recurrence_steps,
+        moe_use_act=args.use_act,
+        moe_act_loss_coeff=args.act_loss_coeff,
     )
     with torch.device("meta"):
         model_meta = GPT(config)
@@ -487,10 +504,22 @@ while True:
     # evaluate the gradient
     synchronize()
     t0 = time.time()
+    train_aux_loss_f = 0.0
+    train_act_loss_f = 0.0
+    train_avg_steps_f = 0.0
     for micro_step in range(grad_accum_steps):
         with autocast_ctx:
-            loss = model(x, y)
-        train_loss = loss.detach() # for logging
+            model_out = model(x, y)
+        if args.use_moe:
+            ce_loss, aux_loss, act_loss, avg_steps = model_out
+            loss = ce_loss + aux_loss + act_loss
+            train_loss = ce_loss.detach()
+            train_aux_loss_f += aux_loss.detach().item() / grad_accum_steps
+            train_act_loss_f += act_loss.detach().item() / grad_accum_steps
+            train_avg_steps_f += avg_steps / grad_accum_steps
+        else:
+            loss = model_out
+            train_loss = loss.detach()
         loss = loss / grad_accum_steps # each .backward() is a grad sum => normalize loss here
         loss.backward()
         x, y, dataloader_state_dict = next(train_loader) # prefetch the next batch while the GPU is busy with forward/backward
@@ -544,6 +573,10 @@ while True:
             "train/mfu": mfu,
             "train/epoch": epoch,
         }
+        if args.use_moe:
+            log_data["train/aux_loss"] = train_aux_loss_f
+            log_data["train/act_loss"] = train_act_loss_f
+            log_data["train/avg_steps"] = train_avg_steps_f
         wandb_run.log(log_data)
 
     # state update

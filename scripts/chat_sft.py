@@ -302,6 +302,14 @@ while True:
                     "n_kv_head": model.config.n_kv_head,
                     "n_embd": model.config.n_embd,
                     "window_pattern": model.config.window_pattern,
+                    "use_moe": model.config.use_moe,
+                    "moe_num_experts": model.config.moe_num_experts,
+                    "moe_num_experts_per_tok": model.config.moe_num_experts_per_tok,
+                    "moe_intermediate": model.config.moe_intermediate,
+                    "moe_aux_loss_coeff": model.config.moe_aux_loss_coeff,
+                    "moe_max_recurrence": model.config.moe_max_recurrence,
+                    "moe_use_act": model.config.moe_use_act,
+                    "moe_act_loss_coeff": model.config.moe_act_loss_coeff,
                 },
                 "user_config": user_config, # inputs to the training script
             }
@@ -315,10 +323,23 @@ while True:
     # evaluate the gradient
     synchronize()
     t0 = time.time()
+    is_moe = model.config.use_moe
+    train_aux_loss_f = 0.0
+    train_act_loss_f = 0.0
+    train_avg_steps_f = 0.0
     for micro_step in range(grad_accum_steps):
         with autocast_ctx:
-            loss = model(x, y)
-        train_loss = loss.detach() # for logging
+            model_out = model(x, y)
+        if is_moe:
+            ce_loss, aux_loss, act_loss, avg_steps = model_out
+            loss = ce_loss + aux_loss + act_loss
+            train_loss = ce_loss.detach()
+            train_aux_loss_f += aux_loss.detach().item() / grad_accum_steps
+            train_act_loss_f += act_loss.detach().item() / grad_accum_steps
+            train_avg_steps_f += avg_steps / grad_accum_steps
+        else:
+            loss = model_out
+            train_loss = loss.detach()
         loss = loss / grad_accum_steps # each .backward() is a grad sum => normalize loss here
         loss.backward()
         x, y = next(train_loader) # prefetch the next batch while the GPU is busy with forward/backward
@@ -352,7 +373,7 @@ while True:
         total_training_time += dt # only count the time after the first 10 steps
     print0(f"step {step:05d} ({pct_done:.2f}%) | loss: {debiased_smooth_loss:.6f} | lrm: {lrm:.2f} | dt: {dt * 1000:.2f}ms | tok/sec: {tok_per_sec:,} | mfu: {mfu:.2f} | epoch: {current_epoch} | total time: {total_training_time/60:.2f}m")
     if step % 10 == 0:
-        wandb_run.log({
+        log_data = {
             "step": step,
             "total_training_flops": flops_so_far,
             "total_training_time": total_training_time,
@@ -362,7 +383,12 @@ while True:
             "train/tok_per_sec": tok_per_sec,
             "train/mfu": mfu,
             "train/epoch": current_epoch,
-        })
+        }
+        if is_moe:
+            log_data["train/aux_loss"] = train_aux_loss_f
+            log_data["train/act_loss"] = train_act_loss_f
+            log_data["train/avg_steps"] = train_avg_steps_f
+        wandb_run.log(log_data)
 
 # print a few more stats
 print0(f"Peak memory usage: {get_max_memory() / 1024 / 1024:.2f}MiB")
