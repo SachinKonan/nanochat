@@ -11,3 +11,15 @@ eval_bundle/
 # Local setup
 CLAUDE.md
 wandb/
+
+logs/
+
+base_data/
+base_checkpoints/
+eval_bundle*
+
+.cache/
+.idea/
+
+nanochat.egg-info/
+tokenizer/

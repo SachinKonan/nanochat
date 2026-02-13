@@ -24,12 +24,21 @@ dependencies = [
     "uvicorn>=0.36.0",
     "wandb>=0.21.3",
     "zstandard>=0.25.0",
+    "sonicmoe",
+    "nvidia-cutlass-dsl==4.2.1",
+    "quack-kernels @ git+https://github.com/Dao-AILab/quack.git@3d0ab3ec2164749caac8f269f771e66a40efd2de",
+    "ninja",
+    "rich",
+    "liger-kernel>=0.6.0",
 ]
 
 [dependency-groups]
 dev = [
     "pytest>=8.0.0",
 ]
+
+[tool.setuptools.packages.find]
+include = ["nanochat*", "scripts*", "tasks*", "tests*"]
 
 [tool.pytest.ini_options]
 markers = [
@@ -46,6 +55,7 @@ torch = [
     { index = "pytorch-cpu", extra = "cpu" },
     { index = "pytorch-cu128", extra = "gpu" },
 ]
+sonicmoe = { path = "third_party/sonic-moe", editable = true }
 
 [[tool.uv.index]]
 name = "pytorch-cpu"

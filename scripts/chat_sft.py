@@ -13,6 +13,7 @@ import argparse
 import os
 os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
 import time
+from dataclasses import asdict
 import wandb
 import torch
 from contextlib import nullcontext
@@ -56,6 +57,13 @@ parser.add_argument("--init-lr-frac", type=float, default=1.0, help="initial LR 
 # Evaluation
 parser.add_argument("--eval-every", type=int, default=150, help="evaluate val bpb every N steps (-1 = disable)")
 parser.add_argument("--eval-tokens", type=int, default=20*524288, help="number of tokens to evaluate val loss on")
+# MoE overrides (for SFT-time recurrence experiments)
+parser.add_argument("--max-recurrence-steps", type=int, default=None, help="override MoE recurrence steps from pretrained config")
+parser.add_argument("--use-act", action="store_true", default=None, help="override: enable ACT for MoE recurrence")
+parser.add_argument("--act-loss-coeff", type=float, default=None, help="override ACT ponder cost coefficient")
+parser.add_argument("--aux-loss-coeff", type=float, default=None, help="override MoE auxiliary loss coefficient")
+parser.add_argument("--moe-backend", type=str, default=None, choices=["sonic", "torch"], help="override MoE backend")
+parser.add_argument("--moe-optim", type=str, default="auto", choices=["auto", "adamw", "muon"], help="optimizer for MoE expert weights: auto (muon for torch, adamw for sonic), adamw, or muon")
 # Output
 parser.add_argument("--dry-run", action="store_true", help="log to wandb but skip checkpoints/report")
 args = parser.parse_args()
@@ -80,6 +88,31 @@ model, tokenizer, meta = load_model("base", device, phase="train", model_tag=arg
 pretrain_batch_size = meta.get("device_batch_size", None)
 if pretrain_batch_size is not None and args.device_batch_size > pretrain_batch_size:
     print0(f"FOOTGUN WARNING: base model training used device_batch_size {pretrain_batch_size}, did you pass in a good --device-batch-size to this script?")
+
+# Apply MoE overrides if provided (for SFT-time recurrence experiments)
+if model.config.use_moe:
+    if args.max_recurrence_steps is not None and args.max_recurrence_steps != model.config.moe_max_recurrence:
+        print0(f"MoE override: moe_max_recurrence {model.config.moe_max_recurrence} -> {args.max_recurrence_steps}")
+        model.config.moe_max_recurrence = args.max_recurrence_steps
+    if args.use_act is not None and args.use_act != model.config.moe_use_act:
+        print0(f"MoE override: moe_use_act {model.config.moe_use_act} -> {args.use_act}")
+        model.config.moe_use_act = args.use_act
+    if args.act_loss_coeff is not None:
+        model.config.moe_act_loss_coeff = args.act_loss_coeff
+    if args.aux_loss_coeff is not None:
+        model.config.moe_aux_loss_coeff = args.aux_loss_coeff
+    # Push config values into MoEMLP modules (no rebuild needed —
+    # halt_head and step_embeds are always present in the state_dict)
+    for block in model.transformer.h:
+        if block.is_moe:
+            block.mlp.max_steps = model.config.moe_max_recurrence
+            block.mlp.use_act = model.config.moe_use_act
+            block.mlp.aux_loss_coeff = model.config.moe_aux_loss_coeff
+            block.mlp.act_loss_coeff = model.config.moe_act_loss_coeff
+            # Unfreeze/freeze halt_head based on ACT setting
+            block.mlp.halt_head.weight.requires_grad_(model.config.moe_use_act)
+            block.mlp.halt_head.bias.requires_grad_(model.config.moe_use_act)
+
 orig_model = model
 model = torch.compile(model, dynamic=False)
 depth = model.config.n_layer
@@ -94,7 +127,7 @@ print0(f"Total batch size {args.total_batch_size:,} => gradient accumulation ste
 token_bytes = get_token_bytes(device=device)
 
 # Initialize the Optimizer (combined MuonAdamW: Muon for matrix params, AdamW for rest)
-optimizer = model.setup_optimizer(unembedding_lr=args.unembedding_lr, embedding_lr=args.embedding_lr, matrix_lr=args.matrix_lr, weight_decay=args.weight_decay)
+optimizer = model.setup_optimizer(unembedding_lr=args.unembedding_lr, embedding_lr=args.embedding_lr, matrix_lr=args.matrix_lr, weight_decay=args.weight_decay, moe_optim=args.moe_optim)
 # Override the initial learning rate as a fraction of the base learning rate
 for group in optimizer.param_groups:
     group["lr"] = group["lr"] * args.init_lr_frac
@@ -294,15 +327,7 @@ while True:
             {
                 "step": step,
                 "val_bpb": val_bpb, # loss at last step
-                "model_config": {
-                    "sequence_len": args.max_seq_len,
-                    "vocab_size": tokenizer.get_vocab_size(),
-                    "n_layer": depth,
-                    "n_head": model.config.n_head,
-                    "n_kv_head": model.config.n_kv_head,
-                    "n_embd": model.config.n_embd,
-                    "window_pattern": model.config.window_pattern,
-                },
+                "model_config": asdict(model.config),
                 "user_config": user_config, # inputs to the training script
             }
         )
@@ -315,10 +340,23 @@ while True:
     # evaluate the gradient
     synchronize()
     t0 = time.time()
+    use_moe = model.config.use_moe
+    train_aux_loss_accum = 0.0
+    train_act_loss_accum = 0.0
+    train_avg_steps_accum = 0.0
     for micro_step in range(grad_accum_steps):
         with autocast_ctx:
-            loss = model(x, y)
-        train_loss = loss.detach() # for logging
+            model_out = model(x, y)
+        if use_moe:
+            ce_loss, aux_loss, act_loss, avg_steps = model_out
+            loss = ce_loss + aux_loss + act_loss
+            train_loss = ce_loss.detach()
+            train_aux_loss_accum += aux_loss.detach().item()
+            train_act_loss_accum += act_loss.detach().item()
+            train_avg_steps_accum += avg_steps
+        else:
+            loss = model_out
+            train_loss = loss.detach()
         loss = loss / grad_accum_steps # each .backward() is a grad sum => normalize loss here
         loss.backward()
         x, y = next(train_loader) # prefetch the next batch while the GPU is busy with forward/backward
@@ -330,6 +368,10 @@ while True:
         group["lr"] = group["initial_lr"] * lrm
         if group['kind'] == 'muon':
             group["momentum"] = muon_momentum
+    # MoE: experts that receive zero tokens have None grads — zero them so the optimizer doesn't crash
+    for p in orig_model.parameters():
+        if p.grad is None and p.requires_grad:
+            p.grad = torch.zeros_like(p)
     optimizer.step()
     model.zero_grad(set_to_none=True)
     synchronize()
@@ -352,7 +394,7 @@ while True:
         total_training_time += dt # only count the time after the first 10 steps
     print0(f"step {step:05d} ({pct_done:.2f}%) | loss: {debiased_smooth_loss:.6f} | lrm: {lrm:.2f} | dt: {dt * 1000:.2f}ms | tok/sec: {tok_per_sec:,} | mfu: {mfu:.2f} | epoch: {current_epoch} | total time: {total_training_time/60:.2f}m")
     if step % 10 == 0:
-        wandb_run.log({
+        log_data = {
             "step": step,
             "total_training_flops": flops_so_far,
             "total_training_time": total_training_time,
@@ -362,7 +404,12 @@ while True:
             "train/tok_per_sec": tok_per_sec,
             "train/mfu": mfu,
             "train/epoch": current_epoch,
-        })
+        }
+        if use_moe:
+            log_data["train/aux_loss"] = train_aux_loss_accum / grad_accum_steps
+            log_data["train/act_loss"] = train_act_loss_accum / grad_accum_steps
+            log_data["train/avg_steps"] = train_avg_steps_accum / grad_accum_steps
+        wandb_run.log(log_data)
 
 # print a few more stats
 print0(f"Peak memory usage: {get_max_memory() / 1024 / 1024:.2f}MiB")

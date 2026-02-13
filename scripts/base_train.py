@@ -51,6 +51,17 @@ parser.add_argument("--aspect-ratio", type=int, default=64, help="model_dim = de
 parser.add_argument("--head-dim", type=int, default=128, help="target head dimension for attention")
 parser.add_argument("--max-seq-len", type=int, default=2048, help="max context length")
 parser.add_argument("--window-pattern", type=str, default="SSSL", help="sliding window pattern tiled across layers: L=full, S=half context (e.g. 'SSL')")
+# MoE (Mixture-of-Experts)
+parser.add_argument("--use-moe", action="store_true", help="replace dense MLP with MoE")
+parser.add_argument("--moe-num-experts", type=int, default=64, help="number of MoE experts")
+parser.add_argument("--moe-top-k", type=int, default=8, help="number of experts activated per token")
+parser.add_argument("--moe-intermediate", type=int, default=0, help="expert intermediate dim (0=auto-derive)")
+parser.add_argument("--aux-loss-coeff", type=float, default=0.01, help="MoE auxiliary load-balancing loss coefficient")
+parser.add_argument("--max-recurrence-steps", type=int, default=1, help="MoE recurrence steps (1=no looping)")
+parser.add_argument("--use-act", action="store_true", help="use Adaptive Computation Time for MoE recurrence")
+parser.add_argument("--act-loss-coeff", type=float, default=0.01, help="ACT ponder cost coefficient")
+parser.add_argument("--moe-backend", type=str, default="sonic", choices=["sonic", "torch"], help="MoE backend: sonic (SonicMoE, default) or torch (pure-PyTorch fallback)")
+parser.add_argument("--moe-optim", type=str, default="auto", choices=["auto", "adamw", "muon"], help="optimizer for MoE expert weights: auto (muon for torch, adamw for sonic), adamw, or muon")
 # Training horizon (only one used, in order of precedence)
 parser.add_argument("--num-iterations", type=int, default=-1, help="explicit number of optimization steps (-1 = disable)")
 parser.add_argument("--target-flops", type=float, default=-1.0, help="calculate num_iterations to reach target_flops (-1 = disable)")
@@ -76,6 +87,7 @@ parser.add_argument("--core-metric-every", type=int, default=2000, help="evaluat
 parser.add_argument("--core-metric-max-per-task", type=int, default=500, help="examples per task for CORE metric")
 parser.add_argument("--sample-every", type=int, default=2000, help="sample from model every N steps (-1 = disable)")
 parser.add_argument("--save-every", type=int, default=-1, help="save checkpoints every N steps (-1 = only at end)")
+parser.add_argument("--no-save", action="store_true", help="skip all checkpoint saving")
 # Output
 parser.add_argument("--model-tag", type=str, default=None, help="override model tag for checkpoint directory name")
 args = parser.parse_args()
@@ -133,6 +145,15 @@ def build_model_meta(depth):
         sequence_len=args.max_seq_len, vocab_size=vocab_size,
         n_layer=depth, n_head=num_heads, n_kv_head=num_heads, n_embd=model_dim,
         window_pattern=args.window_pattern,
+        use_moe=args.use_moe,
+        moe_num_experts=args.moe_num_experts,
+        moe_num_experts_per_tok=args.moe_top_k,
+        moe_intermediate=args.moe_intermediate,
+        moe_aux_loss_coeff=args.aux_loss_coeff,
+        moe_max_recurrence=args.max_recurrence_steps,
+        moe_use_act=args.use_act,
+        moe_act_loss_coeff=args.act_loss_coeff,
+        moe_backend=args.moe_backend,
     )
     with torch.device("meta"):
         model_meta = GPT(config)
@@ -307,6 +328,7 @@ optimizer = model.setup_optimizer(
     # Muon hyperparameters
     matrix_lr=args.matrix_lr * batch_lr_scale,
     weight_decay=weight_decay_scaled,
+    moe_optim=args.moe_optim,
 )
 
 if resuming:
@@ -455,7 +477,7 @@ while True:
         model.train()
 
     # save checkpoint: at the end of the run, or every save_every steps, except at the first step or the resume step
-    if last_step or (step > 0 and step != args.resume_from_step and args.save_every > 0 and step % args.save_every == 0):
+    if not args.no_save and (last_step or (step > 0 and step != args.resume_from_step and args.save_every > 0 and step % args.save_every == 0)):
         save_checkpoint(
             checkpoint_dir,
             step,
@@ -487,10 +509,22 @@ while True:
     # evaluate the gradient
     synchronize()
     t0 = time.time()
+    train_aux_loss_accum = 0.0
+    train_act_loss_accum = 0.0
+    train_avg_steps_accum = 0.0
     for micro_step in range(grad_accum_steps):
         with autocast_ctx:
-            loss = model(x, y)
-        train_loss = loss.detach() # for logging
+            model_out = model(x, y)
+        if args.use_moe:
+            ce_loss, aux_loss, act_loss, avg_steps = model_out
+            loss = ce_loss + aux_loss + act_loss
+            train_loss = ce_loss.detach()
+            train_aux_loss_accum += aux_loss.detach().item()
+            train_act_loss_accum += act_loss.detach().item()
+            train_avg_steps_accum += avg_steps
+        else:
+            loss = model_out
+            train_loss = loss.detach()
         loss = loss / grad_accum_steps # each .backward() is a grad sum => normalize loss here
         loss.backward()
         x, y, dataloader_state_dict = next(train_loader) # prefetch the next batch while the GPU is busy with forward/backward
@@ -503,6 +537,10 @@ while True:
         if group['kind'] == 'muon':
             group["momentum"] = muon_momentum
             group["weight_decay"] = muon_weight_decay
+    # MoE: experts that receive zero tokens have None grads — zero them so the optimizer doesn't crash
+    for p in orig_model.parameters():
+        if p.grad is None and p.requires_grad:
+            p.grad = torch.zeros_like(p)
     optimizer.step()
     model.zero_grad(set_to_none=True)
     train_loss_f = train_loss.item() # .item() is a CPU-GPU sync point
@@ -544,6 +582,10 @@ while True:
             "train/mfu": mfu,
             "train/epoch": epoch,
         }
+        if args.use_moe:
+            log_data["train/aux_loss"] = train_aux_loss_accum / grad_accum_steps
+            log_data["train/act_loss"] = train_act_loss_accum / grad_accum_steps
+            log_data["train/avg_steps"] = train_avg_steps_accum / grad_accum_steps
         wandb_run.log(log_data)
 
     # state update

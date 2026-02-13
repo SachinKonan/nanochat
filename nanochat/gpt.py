@@ -22,6 +22,18 @@ import torch.nn.functional as F
 from nanochat.common import get_dist_info, print0
 from nanochat.optim import MuonAdamW, DistMuonAdamW
 
+try:
+    from liger_kernel.ops.fused_linear_cross_entropy import LigerFusedLinearCrossEntropyFunction
+    HAS_LIGER_FLCE = True
+except ImportError:
+    HAS_LIGER_FLCE = False
+
+try:
+    from quack import cross_entropy as quack_cross_entropy
+    HAS_QUACK_CE = True
+except ImportError:
+    HAS_QUACK_CE = False
+
 # Our custom Flash Attention module that automatically uses FA3 on Hopper+ and SDPA fallback elsewhere
 from nanochat.flash_attention import flash_attn
 
@@ -37,6 +49,16 @@ class GPTConfig:
     # Characters: L=long (full context), S=short (half context)
     # Examples: "L"=all full context, "SL"=alternating, "SSL"=two short then one long
     window_pattern: str = "SSSL"
+    # MoE (Mixture-of-Experts) configuration
+    use_moe: bool = False
+    moe_num_experts: int = 64
+    moe_num_experts_per_tok: int = 8
+    moe_intermediate: int = 0        # 0 = auto-derive (n_embd/3 aligned to 64)
+    moe_aux_loss_coeff: float = 0.01
+    moe_max_recurrence: int = 1      # 1 = no looping
+    moe_use_act: bool = False
+    moe_act_loss_coeff: float = 0.01
+    moe_backend: str = "sonic"       # "sonic" (SonicMoE, default) or "torch" (pure-PyTorch fallback)
 
 
 def norm(x):
@@ -135,12 +157,33 @@ class Block(nn.Module):
     def __init__(self, config, layer_idx):
         super().__init__()
         self.attn = CausalSelfAttention(config, layer_idx)
-        self.mlp = MLP(config)
+        self.is_moe = config.use_moe
+        if self.is_moe:
+            from nanochat.moe import MoEMLP
+            self.mlp = MoEMLP(
+                hidden_size=config.n_embd,
+                num_experts=config.moe_num_experts,
+                num_experts_per_tok=config.moe_num_experts_per_tok,
+                expert_intermediate=config.moe_intermediate,
+                max_recurrence_steps=config.moe_max_recurrence,
+                use_act=config.moe_use_act,
+                aux_loss_coeff=config.moe_aux_loss_coeff,
+                act_loss_coeff=config.moe_act_loss_coeff,
+                backend=config.moe_backend,
+            )
+        else:
+            self.mlp = MLP(config)
 
     def forward(self, x, ve, cos_sin, window_size, kv_cache):
         x = x + self.attn(norm(x), ve, cos_sin, window_size, kv_cache)
-        x = x + self.mlp(norm(x))
-        return x
+        if self.is_moe:
+            B, T, D = x.shape
+            mlp_out, aux_loss, act_loss, avg_steps = self.mlp(norm(x).reshape(-1, D))
+            x = x + mlp_out.reshape(B, T, D)
+            return x, aux_loss, act_loss, avg_steps
+        else:
+            x = x + self.mlp(norm(x))
+            return x
 
 
 class GPT(nn.Module):
@@ -213,8 +256,11 @@ class GPT(nn.Module):
             torch.nn.init.uniform_(block.attn.c_k.weight, -s, s)
             torch.nn.init.uniform_(block.attn.c_v.weight, -s, s)
             torch.nn.init.zeros_(block.attn.c_proj.weight) # projections are zero
-            torch.nn.init.uniform_(block.mlp.c_fc.weight, -s, s)
-            torch.nn.init.zeros_(block.mlp.c_proj.weight)
+            if block.is_moe:
+                block.mlp.init_weights(n_embd)
+            else:
+                torch.nn.init.uniform_(block.mlp.c_fc.weight, -s, s)
+                torch.nn.init.zeros_(block.mlp.c_proj.weight)
 
         # Per-layer scalars
         self.resid_lambdas.fill_(1.0)   # 1.0 => typical residual connections at init
@@ -300,12 +346,30 @@ class GPT(nn.Module):
         This is ~1% off from the exact formulas of Chinchilla paper, the difference is:
         - Chinchilla counts the embedding layer as flops (? weird, it's just a lookup => we ignore)
         - Chinchilla counts exp/sum/divide in attention softmax as flops (a little sus and very tiny => we ignore)
+
+        For MoE: we exclude all MoE params from the generic 6*N calculation and instead
+        add 6 * top_k * 3 * h * expert_intermediate * recurrence per MoE layer (active FLOPs only).
         """
         nparams = sum(p.numel() for p in self.parameters())
         # Exclude non-matmul params: embeddings and per-layer scalars
         value_embeds_numel = sum(ve.weight.numel() for ve in self.value_embeds.values())
         nparams_exclude = (self.transformer.wte.weight.numel() + value_embeds_numel +
                           self.resid_lambdas.numel() + self.x0_lambdas.numel())
+
+        # For MoE blocks, exclude total MoE params from generic calculation and add active FLOPs
+        moe_flops = 0
+        if self.config.use_moe:
+            for block in self.transformer.h:
+                if block.is_moe:
+                    mlp = block.mlp
+                    # Exclude all MoE params from generic 6*N
+                    moe_params = sum(p.numel() for p in mlp.parameters())
+                    nparams_exclude += moe_params
+                    # Add active FLOPs: 6 * top_k * 3 * hidden * expert_inter * recurrence
+                    recurrence = mlp.max_steps
+                    active_fwd = mlp.num_experts_per_tok * 3 * mlp.hidden_size * mlp.expert_intermediate
+                    moe_flops += 6 * active_fwd * recurrence
+
         h, q, t = self.config.n_head, self.config.n_embd // self.config.n_head, self.config.sequence_len
         # Sum attention FLOPs per layer, accounting for sliding window
         attn_flops = 0
@@ -313,7 +377,7 @@ class GPT(nn.Module):
             window = window_size[0]  # (left, right) tuple, we use left
             effective_seq = t if window < 0 else min(window, t)
             attn_flops += 12 * h * q * effective_seq
-        num_flops_per_token = 6 * (nparams - nparams_exclude) + attn_flops
+        num_flops_per_token = 6 * (nparams - nparams_exclude) + attn_flops + moe_flops
         return num_flops_per_token
 
     def num_scaling_params(self):
@@ -327,6 +391,7 @@ class GPT(nn.Module):
 
         Returns a dict with counts for each parameter group, so downstream analysis
         can experiment with which combination gives the cleanest scaling laws.
+        For MoE models, transformer_matrices counts only active params (attention + active expert FLOPs).
         """
         # Count each group separately (mirrors the grouping in setup_optimizers)
         wte = sum(p.numel() for p in self.transformer.wte.parameters())
@@ -345,18 +410,60 @@ class GPT(nn.Module):
             'total': total,
         }
 
-    def setup_optimizer(self, unembedding_lr=0.004, embedding_lr=0.2, matrix_lr=0.02, weight_decay=0.0, adam_betas=(0.8, 0.95), scalar_lr=0.5):
+    def setup_optimizer(self, unembedding_lr=0.004, embedding_lr=0.2, matrix_lr=0.02, weight_decay=0.0, adam_betas=(0.8, 0.95), scalar_lr=0.5, moe_optim='auto'):
         model_dim = self.config.n_embd
         ddp, rank, local_rank, world_size = get_dist_info()
 
+        # Resolve moe_optim: "auto" → adamw for sonic (3D stacked), muon for torch (2D matrices)
+        if moe_optim == 'auto':
+            moe_optim = 'adamw' if self.config.moe_backend == 'sonic' else 'muon'
+        print0(f"MoE expert optimizer: {moe_optim}")
+
         # Separate out all parameters into groups
-        matrix_params = list(self.transformer.h.parameters())
+        moe_router_params = []        # router weights → AdamW
+        moe_halt_params = []          # halt_head weights → AdamW
+        moe_expert_muon_params = []   # expert weights → Muon (2D matrices only)
+        moe_expert_adamw_params = []  # expert weights → AdamW (3D stacked or user-forced)
+        non_moe_matrix_params = []    # attention + dense MLP params → Muon
+
+        for block in self.transformer.h:
+            # Attention params always go to Muon
+            non_moe_matrix_params.extend(list(block.attn.parameters()))
+            if block.is_moe:
+                mlp = block.mlp
+                # Router → AdamW
+                if hasattr(mlp.moe, 'router'):
+                    moe_router_params.extend(list(mlp.moe.router.parameters()))
+                # Halt head → AdamW (only trainable params — frozen when not using ACT)
+                moe_halt_params.extend([p for p in mlp.halt_head.parameters() if p.requires_grad])
+                # Expert weights → Muon or AdamW based on moe_optim
+                if hasattr(mlp.moe, 'experts'):
+                    # TorchMoE: individual 2D matrices
+                    if moe_optim == 'muon':
+                        moe_expert_muon_params.extend(list(mlp.moe.experts.parameters()))
+                    else:
+                        moe_expert_adamw_params.extend(list(mlp.moe.experts.parameters()))
+                elif hasattr(mlp.moe, 'c_fc'):
+                    # SonicMoE: 3D stacked tensors — must use AdamW (Muon requires 2D)
+                    moe_expert_adamw_params.extend(list(mlp.moe.c_fc.parameters()))
+                    moe_expert_adamw_params.extend(list(mlp.moe.c_proj.parameters()))
+            else:
+                non_moe_matrix_params.extend(list(block.mlp.parameters()))
+
+        matrix_params = non_moe_matrix_params + moe_expert_muon_params
         value_embeds_params = list(self.value_embeds.parameters())
         embedding_params = list(self.transformer.wte.parameters())
         lm_head_params = list(self.lm_head.parameters())
         resid_params = [self.resid_lambdas]
         x0_params = [self.x0_lambdas]
-        assert len(list(self.parameters())) == len(matrix_params) + len(embedding_params) + len(lm_head_params) + len(value_embeds_params) + len(resid_params) + len(x0_params)
+
+        # Sanity check: all trainable parameters accounted for
+        all_grouped = (len(matrix_params) + len(embedding_params) + len(lm_head_params) +
+                      len(value_embeds_params) + len(resid_params) + len(x0_params) +
+                      len(moe_router_params) + len(moe_halt_params) + len(moe_expert_adamw_params))
+        trainable_params = [p for p in self.parameters() if p.requires_grad]
+        assert len(trainable_params) == all_grouped, \
+            f"Parameter count mismatch: {len(trainable_params)} trainable vs {all_grouped} grouped"
 
         # Scale the LR for the AdamW parameters by ∝1/√dmodel (tuned for 768 dim model)
         dmodel_lr_scale = (model_dim / 768) ** -0.5
@@ -371,6 +478,23 @@ class GPT(nn.Module):
             dict(kind='adamw', params=resid_params, lr=scalar_lr * 0.01, betas=adam_betas, eps=1e-10, weight_decay=0.0),
             dict(kind='adamw', params=x0_params, lr=scalar_lr, betas=(0.96, 0.95), eps=1e-10, weight_decay=0.0),  # higher beta1 for x0
         ]
+        # MoE router and halt_head → AdamW (small linear layers, not standard weight matrices)
+        if moe_router_params:
+            param_groups.append(dict(
+                kind='adamw', params=moe_router_params, lr=matrix_lr * dmodel_lr_scale,
+                betas=adam_betas, eps=1e-10, weight_decay=0.0,
+            ))
+        if moe_halt_params:
+            param_groups.append(dict(
+                kind='adamw', params=moe_halt_params, lr=matrix_lr * dmodel_lr_scale,
+                betas=adam_betas, eps=1e-10, weight_decay=0.0,
+            ))
+        # MoE expert weights → AdamW (SonicMoE 3D stacked, or user-forced via --moe-optim=adamw)
+        if moe_expert_adamw_params:
+            param_groups.append(dict(
+                kind='adamw', params=moe_expert_adamw_params, lr=matrix_lr * dmodel_lr_scale,
+                betas=adam_betas, eps=1e-10, weight_decay=0.0,
+            ))
         # Muon groups (matrix params, grouped by shape for stacking)
         for shape in sorted({p.shape for p in matrix_params}):
             group_params = [p for p in matrix_params if p.shape == shape]
@@ -400,26 +524,64 @@ class GPT(nn.Module):
         x = self.transformer.wte(idx) # embed current token
         x = norm(x)
         x0 = x  # save initial normalized embedding for x0 residual
+        total_aux_loss = 0.0
+        total_act_loss = 0.0
+        total_avg_steps = 0.0
+        num_moe_layers = 0
         for i, block in enumerate(self.transformer.h):
             x = self.resid_lambdas[i] * x + self.x0_lambdas[i] * x0
             ve = self.value_embeds[str(i)](idx) if str(i) in self.value_embeds else None
-            x = block(x, ve, cos_sin, self.window_sizes[i], kv_cache)
+            block_out = block(x, ve, cos_sin, self.window_sizes[i], kv_cache)
+            if block.is_moe:
+                x, aux_loss, act_loss, avg_steps = block_out
+                total_aux_loss = total_aux_loss + aux_loss
+                total_act_loss = total_act_loss + act_loss
+                total_avg_steps += avg_steps
+                num_moe_layers += 1
+            else:
+                x = block_out
         x = norm(x)
 
-        # Forward the lm_head (compute logits)
-        softcap = 15 # smoothly cap the logits to the range [-softcap, softcap]
-        logits = self.lm_head(x) # (B, T, padded_vocab_size) <- very big tensor, large amount of memory
-        logits = logits[..., :self.config.vocab_size] # slice to remove padding
-        logits = logits.float() # switch to fp32 for logit softcap and loss computation
-        logits = softcap * torch.tanh(logits / softcap) # squash the logits
-
         if targets is not None:
-            # training: given the targets, compute and return the loss
-            # TODO experiment with chunked cross-entropy?
-            loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1), ignore_index=-1, reduction=loss_reduction)
-            return loss
+            # Training path: pick the best available CE kernel
+            use_quack = HAS_QUACK_CE and self.config.use_moe and self.config.moe_backend == 'sonic'
+            use_liger = HAS_LIGER_FLCE and not use_quack and loss_reduction == 'mean'
+            if use_liger:
+                # Liger FLCE: fused lm_head + softcap + CE, never materializes (B,T,V) logits
+                ce_loss = LigerFusedLinearCrossEntropyFunction.apply(
+                    x.view(-1, x.size(-1)),                       # (B*T, D)
+                    self.lm_head.weight[:self.config.vocab_size],  # (V, D) — slice out padding rows
+                    targets.view(-1),                              # (B*T,)
+                    None,             # bias
+                    None,             # ce_weight
+                    -1,               # ignore_index (nanochat uses -1, not -100)
+                    0.0,              # lse_square_scale
+                    0.0,              # label_smoothing
+                    loss_reduction,   # "mean"
+                    15.0,             # softcap — Liger applies tanh softcap internally
+                )
+            else:
+                # Materialize logits, then use quack CE (Hopper) or F.cross_entropy (fallback)
+                softcap = 15
+                logits = self.lm_head(x)
+                logits = logits[..., :self.config.vocab_size]
+                logits = logits.float()
+                logits = softcap * torch.tanh(logits / softcap)
+                if use_quack:
+                    ce_loss = quack_cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1), ignore_index=-1, reduction=loss_reduction)
+                else:
+                    ce_loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1), ignore_index=-1, reduction=loss_reduction)
+            if self.config.use_moe and loss_reduction == 'mean':
+                avg_steps = total_avg_steps / max(num_moe_layers, 1)
+                return ce_loss, total_aux_loss, total_act_loss, avg_steps
+            return ce_loss
         else:
-            # inference: just return the logits directly
+            # Inference: need actual logits
+            softcap = 15
+            logits = self.lm_head(x)
+            logits = logits[..., :self.config.vocab_size]
+            logits = logits.float()
+            logits = softcap * torch.tanh(logits / softcap)
             return logits
 
     @torch.inference_mode()
